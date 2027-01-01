@@ -1,30 +1,50 @@
 # In-app updater
 
-Tasks can check a releases feed, download a newer APK, confirm it is signed with the same key as the installed app, and hand it to the Android package installer.
+Tasks checks the latest GitHub Release on the public repo `thomasthewise97/tasks-app`, the same pattern Selah Bug uses: read `https://api.github.com/repos/thomasthewise97/tasks-app/releases/latest`, download the APK, confirm it is signed with the installed app's key, then hand it to the Android package installer.
 
-## Feed
+## Default feed
 
-Settings → Releases feed URL. The feed is JSON:
+v1.0.1 bakes in:
+
+```
+https://api.github.com/repos/thomasthewise97/tasks-app/releases/latest
+```
+
+Each release should publish:
+
+- `tasks-1.0.1.apk` (or another `.apk` whose name contains `tasks`)
+- `tasks-release.json`
+
+`tasks-release.json` is the feed v1.0.0 already understands:
 
 ```json
 {
   "versionCode": 2,
   "versionName": "1.0.1",
-  "apkUrl": "https://example.com/tasks-1.0.1.apk",
-  "sha256": "optional lowercase hex digest of the APK",
+  "apkUrl": "https://github.com/thomasthewise97/tasks-app/releases/download/v1.0.1/tasks-1.0.1.apk",
+  "sha256": "lowercase hex digest of the APK",
   "notes": "optional"
 }
 ```
 
-The app installs only when `versionCode` is higher than the installed build and the APK signer matches the installed app.
+If that JSON asset is present, the updater follows it so `versionCode` stays authoritative. If it is missing, the updater uses the release tag and the APK asset.
 
-## What is still needed
+The app installs only when the remote version is newer and the APK signer matches the installed app.
 
-No releases host was available for this first build. After the first sideload:
+## v1.0.0 on the phone
 
-1. Host `tasks-release.json` and the signed APK on HTTPS (GitHub Releases, a static bucket, or any host the phone can reach).
-2. Put that JSON URL in Settings, or rebuild with `-Ptasks.updateFeedUrl=https://...`.
-3. Allow Tasks to install unknown apps when Android asks.
-4. Sign every later APK with the same release keystore.
+v1.0.0 does not know the GitHub API. Its Settings feed starts empty and expects `tasks-release.json`. After the first GitHub Release is published, paste this URL into Settings → Releases feed URL, then tap Check for updates:
 
-The first APK still has to be installed by hand. Later updates can use the in-app checker once the feed URL is set.
+```
+https://github.com/thomasthewise97/tasks-app/releases/latest/download/tasks-release.json
+```
+
+That path does not need a GitHub login. Allow Tasks to install unknown apps when Android asks.
+
+## Publishing a later release
+
+1. Bump `versionCode` and `versionName`.
+2. Build a release APK signed with the same keystore described in `docs/signing.md`.
+3. Create a GitHub Release tagged `vX.Y.Z`.
+4. Upload the APK and a matching `tasks-release.json`.
+5. Keep the repository public and free of personal data, keystores, and secrets.

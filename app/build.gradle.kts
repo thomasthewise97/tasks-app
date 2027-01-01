@@ -22,10 +22,14 @@ android {
         applicationId = "app.tasks"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "UPDATE_FEED_URL", "\"${project.findProperty("tasks.updateFeedUrl") ?: ""}\"")
+        buildConfigField(
+            "String",
+            "UPDATE_FEED_URL",
+            "\"${project.findProperty("tasks.updateFeedUrl") ?: "https://api.github.com/repos/thomasthewise97/tasks-app/releases/latest"}\"",
+        )
     }
 
     signingConfigs {

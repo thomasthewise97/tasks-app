@@ -9,32 +9,20 @@ import android.net.Uri
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
-@Serializable
-data class ReleaseFeed(
-    val versionCode: Int,
-    val versionName: String,
-    val apkUrl: String,
-    val sha256: String? = null,
-    val notes: String? = null,
-)
-
 class AppUpdater(private val context: Context) {
-    private val json = Json { ignoreUnknownKeys = true }
-
     suspend fun check(feedUrl: String): Result<ReleaseFeed?> = withContext(Dispatchers.IO) {
-        if (feedUrl.isBlank()) return@withContext Result.success(null)
+        val url = feedUrl.ifBlank { ReleaseFeeds.DEFAULT_FEED_URL }
         runCatching {
-            val body = readUrl(feedUrl)
-            val feed = json.decodeFromString<ReleaseFeed>(body)
-            val current = context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode.toInt()
-            if (feed.versionCode > current) feed else null
+            val feed = resolve(url) ?: return@runCatching null
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            val currentCode = info.longVersionCode.toInt()
+            val currentName = info.versionName.orEmpty()
+            if (ReleaseFeeds.isNewer(feed, currentCode, currentName)) feed else null
         }
     }
 
@@ -51,18 +39,50 @@ class AppUpdater(private val context: Context) {
         }
     }
 
+    private fun resolve(url: String): ReleaseFeed? {
+        var current = url
+        repeat(3) {
+            when (val parsed = ReleaseFeeds.parse(readUrl(current))) {
+                is ParsedFeed.Ready -> return parsed.feed
+                is ParsedFeed.Follow -> current = parsed.url
+                ParsedFeed.None -> return null
+            }
+        }
+        return null
+    }
+
     private fun readUrl(url: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15000
-        conn.readTimeout = 15000
-        conn.inputStream.bufferedReader().use { return it.readText() }
+        val conn = open(url, readTimeoutMs = 15000)
+        try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.readText().orEmpty()
+            require(code in 200..299) { "Update check failed ($code)" }
+            return text
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun download(url: String, dest: File) {
+        val conn = open(url, readTimeoutMs = 60000)
+        try {
+            val code = conn.responseCode
+            require(code in 200..299) { "APK download failed ($code)" }
+            conn.inputStream.use { input -> dest.outputStream().use { input.copyTo(it) } }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun open(url: String, readTimeoutMs: Int): HttpURLConnection {
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 20000
-        conn.readTimeout = 60000
-        conn.inputStream.use { input -> dest.outputStream().use { input.copyTo(it) } }
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 15000
+        conn.readTimeout = readTimeoutMs
+        conn.setRequestProperty("User-Agent", "Tasks-Android")
+        conn.setRequestProperty("Accept", "application/vnd.github+json, application/json, application/octet-stream, */*")
+        return conn
     }
 
     private fun sha256(file: File): String {
@@ -125,6 +145,10 @@ class AppUpdater(private val context: Context) {
 
     fun installPermissionIntent(): Intent =
         Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+
+    companion object {
+        const val DEFAULT_FEED_URL = ReleaseFeeds.DEFAULT_FEED_URL
+    }
 }
 
 class UpdateInstallReceiver : android.content.BroadcastReceiver() {

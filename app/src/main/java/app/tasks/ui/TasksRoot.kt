@@ -93,7 +93,9 @@ import app.tasks.domain.RepeatKind
 import app.tasks.domain.RepeatRule
 import app.tasks.domain.SmartView
 import app.tasks.domain.ThemeMode
+import app.tasks.BuildConfig
 import app.tasks.update.AppUpdater
+import app.tasks.update.ReleaseFeeds
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.DayOfWeek
@@ -968,7 +970,12 @@ private fun SettingsPane(
 ) {
     val context = LocalContext.current
     val prefs = context.getSharedPreferences("tasks", android.content.Context.MODE_PRIVATE)
-    var feed by remember { mutableStateOf(prefs.getString("updateFeed", "") ?: "") }
+    var feed by remember {
+        mutableStateOf(
+            prefs.getString("updateFeed", null)?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.UPDATE_FEED_URL.ifBlank { ReleaseFeeds.DEFAULT_FEED_URL },
+        )
+    }
     var updateStatus by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val csvPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1017,9 +1024,10 @@ private fun SettingsPane(
                     updateStatus = "Allow Tasks to install updates, then check again"
                     return@launch
                 }
+                prefs.edit().putString("updateFeed", feed).apply()
                 updateStatus = updater.check(feed).fold(
                     onSuccess = { release ->
-                        if (release == null) "Up to date, or no feed configured"
+                        if (release == null) "Up to date"
                         else updater.downloadAndInstall(release).fold({ "Installing ${release.versionName}" }, { it.message ?: "Update failed" })
                     },
                     onFailure = { it.message ?: "Update check failed" },

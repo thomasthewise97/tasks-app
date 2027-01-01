@@ -24,7 +24,7 @@ The look is a clean light list app with an optional dark theme: a drawer of list
 
 Release signing is described in `docs/signing.md`. The keystore stays out of the repo.
 
-The first install is a sideload of the signed release APK. Later updates can use Settings → Check for updates once a releases feed URL is set. See `docs/updater.md`.
+The first install is a sideload of the signed release APK. Later updates check the latest GitHub Release on `thomasthewise97/tasks-app`. See `docs/updater.md`.
 
 ## Docs
 
