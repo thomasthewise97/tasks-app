@@ -4,7 +4,7 @@ Tasks checks the latest GitHub Release on the public repo `thomasthewise97/tasks
 
 ## Default feed
 
-v1.0.1 bakes in:
+v1.0.2 bakes in:
 
 ```
 https://api.github.com/repos/thomasthewise97/tasks-app/releases/latest
@@ -12,16 +12,16 @@ https://api.github.com/repos/thomasthewise97/tasks-app/releases/latest
 
 Each release should publish:
 
-- `tasks-1.0.1.apk` (or another `.apk` whose name contains `tasks`)
+- `tasks-1.0.2.apk` (or another `.apk` whose name contains `tasks`)
 - `tasks-release.json`
 
 `tasks-release.json` is the feed v1.0.0 already understands:
 
 ```json
 {
-  "versionCode": 2,
-  "versionName": "1.0.1",
-  "apkUrl": "https://github.com/thomasthewise97/tasks-app/releases/download/v1.0.1/tasks-1.0.1.apk",
+  "versionCode": 3,
+  "versionName": "1.0.2",
+  "apkUrl": "https://github.com/thomasthewise97/tasks-app/releases/download/v1.0.2/tasks-1.0.2.apk",
   "sha256": "lowercase hex digest of the APK",
   "notes": "optional"
 }

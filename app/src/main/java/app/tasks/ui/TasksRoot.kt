@@ -16,8 +16,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Check
@@ -46,10 +52,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,6 +67,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,8 +75,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -85,6 +97,8 @@ import app.tasks.data.HabitEntity
 import app.tasks.data.Snapshot
 import app.tasks.data.TaskEntity
 import app.tasks.data.TasksRepository
+import app.tasks.domain.AppLayout
+import app.tasks.domain.HabitOrder
 import app.tasks.domain.HabitSchedule
 import app.tasks.domain.HabitStreaks
 import app.tasks.domain.HabitXlsx
@@ -102,17 +116,46 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-private sealed class Dest {
+internal sealed class Dest {
     data class Smart(val view: SmartView) : Dest()
     data class ListDest(val id: String) : Dest()
     data object Habits : Dest()
     data class HabitDest(val id: String) : Dest()
     data object Settings : Dest()
     data object History : Dest()
+    data object Archive : Dest()
+    data object ImportBackup : Dest()
+}
+
+internal fun Dest.encode(): String = when (this) {
+    is Dest.Smart -> "smart:${view.name}"
+    is Dest.ListDest -> "list:$id"
+    Dest.Habits -> "habits"
+    is Dest.HabitDest -> "habit:$id"
+    Dest.Settings -> "settings"
+    Dest.History -> "history"
+    Dest.Archive -> "archive"
+    Dest.ImportBackup -> "import"
+}
+
+internal fun decodeDest(raw: String?): Dest {
+    if (raw.isNullOrBlank()) return Dest.Smart(SmartView.TODAY)
+    return when {
+        raw.startsWith("smart:") -> Dest.Smart(runCatching { SmartView.valueOf(raw.substringAfter(":")) }.getOrDefault(SmartView.TODAY))
+        raw.startsWith("list:") -> Dest.ListDest(raw.substringAfter(":"))
+        raw.startsWith("habit:") -> Dest.HabitDest(raw.substringAfter(":"))
+        raw == "habits" -> Dest.Habits
+        raw == "settings" -> Dest.Settings
+        raw == "history" -> Dest.History
+        raw == "archive" -> Dest.Archive
+        raw == "import" -> Dest.ImportBackup
+        else -> Dest.Smart(SmartView.TODAY)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -127,214 +170,610 @@ fun TasksRoot(
     val app = context.applicationContext as TasksApplication
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
-    var dest by remember { mutableStateOf<Dest>(Dest.Smart(SmartView.TODAY)) }
-    var editingId by remember { mutableStateOf(openTaskId) }
-    var quickAdd by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf<String?>(null) }
+    val snackbar = remember { SnackbarHostState() }
+    val wide = AppLayout.usesWideLayout(LocalConfiguration.current.screenWidthDp.toFloat())
+    var tabName by rememberSaveable { mutableStateOf(AppTab.TASKS.name) }
+    var destKey by rememberSaveable { mutableStateOf(Dest.Smart(SmartView.TODAY).encode()) }
+    var lastTasksKey by rememberSaveable { mutableStateOf(Dest.Smart(SmartView.TODAY).encode()) }
+    var editingId by rememberSaveable { mutableStateOf(openTaskId) }
+    var overlayKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var moreOpen by rememberSaveable { mutableStateOf(false) }
+    var quickAddOpen by rememberSaveable { mutableStateOf(false) }
+    var quickAdd by rememberSaveable { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
+    var calendarMonth by rememberSaveable { mutableStateOf(YearMonth.now().toString()) }
+    var calendarDay by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
+    var selectedHabitId by rememberSaveable { mutableStateOf<String?>(null) }
+    var message by rememberSaveable { mutableStateOf<String?>(null) }
     val today = LocalDate.now()
+    val tab = runCatching { AppTab.valueOf(tabName) }.getOrDefault(AppTab.TASKS)
+    val dest = decodeDest(destKey)
+    val overlay = overlayKey?.let { decodeDest(it) }
 
     LaunchedEffect(openTaskId) { if (openTaskId != null) editingId = openTaskId }
+    LaunchedEffect(message) {
+        val text = message ?: return@LaunchedEffect
+        snackbar.showSnackbar(text)
+        message = null
+    }
 
     if (snapshot == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Loading") }
+        Box(Modifier.fillMaxSize().statusBarsPadding(), contentAlignment = Alignment.Center) { Text("Loading") }
         return
     }
 
-    val title = when (val d = dest) {
-        is Dest.Smart -> when (d.view) {
-            SmartView.TODAY -> "Today"
-            SmartView.NEXT_7 -> "Next 7 Days"
-            SmartView.ALL -> "All"
-            SmartView.INBOX -> "Inbox"
-            SmartView.COMPLETED -> "Completed"
-        }
-        is Dest.ListDest -> snapshot.lists.firstOrNull { it.id == d.id }?.name ?: "List"
-        Dest.Habits -> "Habits"
-        is Dest.HabitDest -> snapshot.habits.firstOrNull { it.id == d.id }?.name ?: "Habit"
-        Dest.Settings -> "Settings"
-        Dest.History -> "Completed"
+    fun selectTasksDest(next: Dest) {
+        destKey = next.encode()
+        if (next is Dest.Smart || next is Dest.ListDest) lastTasksKey = next.encode()
+        tabName = AppTab.TASKS.name
+        overlayKey = null
     }
 
-    val visibleTasks = remember(snapshot, dest, today) { filterTasks(snapshot, dest, today) }
-    val currentListId = when (val d = dest) {
-        is Dest.ListDest -> d.id
-        is Dest.Smart -> if (d.view == SmartView.INBOX) snapshot.lists.firstOrNull { it.isInbox }?.id else snapshot.lists.firstOrNull { it.isInbox }?.id
+    val title = when {
+        overlay != null -> overlayTitle(overlay, snapshot)
+        tab == AppTab.CALENDAR -> "Calendar"
+        tab == AppTab.HABITS -> snapshot.habits.firstOrNull { it.id == selectedHabitId }?.name ?: "Habits"
+        tab == AppTab.SEARCH -> "Search"
+        else -> overlayTitle(dest, snapshot)
+    }
+
+    val taskDest = if (dest is Dest.Smart || dest is Dest.ListDest) dest else decodeDest(lastTasksKey)
+    val visibleTasks = remember(snapshot, taskDest, today) { filterTasks(snapshot, taskDest, today) }
+    val currentListId = when (taskDest) {
+        is Dest.ListDest -> taskDest.id
         else -> snapshot.lists.firstOrNull { it.isInbox }?.id
     }
+    val showFab = overlay == null && tab != AppTab.HABITS && !(wide && editingId != null && tab == AppTab.TASKS)
+    val selectedTab = if (moreOpen) AppTab.MORE else tab
 
-    ModalNavigationDrawer(
-        drawerState = drawer,
-        drawerContent = {
-            ModalDrawerSheet(Modifier.width(300.dp)) {
-                DrawerContent(snapshot, dest, onSelect = {
-                    dest = it
-                    scope.launch { drawer.close() }
-                }, onAddList = { name, categoryId ->
-                    scope.launch { app.repository.addList(name, categoryId) }
-                }, onAddCategory = { name ->
-                    scope.launch { app.repository.addCategory(name) }
-                }, onRenameList = { id, name -> scope.launch { app.repository.renameList(id, name) } },
-                    onArchiveList = { id -> scope.launch { app.repository.archiveList(id, true) } },
-                    onMoveList = { id, delta -> scope.launch { app.repository.moveList(id, delta) } },
-                    onRenameCategory = { id, name -> scope.launch { app.repository.renameCategory(id, name) } },
-                    onArchiveCategory = { id -> scope.launch { app.repository.archiveCategory(id, true) } },
-                    onMoveCategory = { id, delta -> scope.launch { app.repository.moveCategory(id, delta) } },
-                )
-            }
+    val drawerCallbacks = DrawerCallbacks(
+        onSelect = {
+            selectTasksDest(it)
+            scope.launch { drawer.close() }
         },
-    ) {
+        onAddList = { name, categoryId -> scope.launch { app.repository.addList(name, categoryId) } },
+        onAddCategory = { name -> scope.launch { app.repository.addCategory(name) } },
+        onRenameList = { id, name -> scope.launch { app.repository.renameList(id, name) } },
+        onArchiveList = { id -> scope.launch { app.repository.archiveList(id, true) } },
+        onMoveList = { id, delta -> scope.launch { app.repository.moveList(id, delta) } },
+        onRenameCategory = { id, name -> scope.launch { app.repository.renameCategory(id, name) } },
+        onArchiveCategory = { id -> scope.launch { app.repository.archiveCategory(id, true) } },
+        onMoveCategory = { id, delta -> scope.launch { app.repository.moveCategory(id, delta) } },
+    )
+
+    val onToggle: (TaskEntity) -> Unit = { task ->
+        scope.launch {
+            if (task.completed) app.repository.uncompleteTask(task.id) else app.repository.completeTask(task.id)
+            app.scheduler.rescheduleAll()
+        }
+    }
+
+    @Composable
+    fun MainScaffold() {
         Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopAppBar(
                     title = { Text(title, fontWeight = FontWeight.SemiBold) },
                     navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawer.open() } }) {
-                            Icon(Icons.Outlined.Menu, contentDescription = "Lists")
+                        when {
+                            overlay != null || (!wide && tab == AppTab.HABITS && selectedHabitId != null) -> {
+                                IconButton(onClick = {
+                                    overlayKey = null
+                                    if (tab == AppTab.HABITS) selectedHabitId = null
+                                }) {
+                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
+                                }
+                            }
+                            !wide && tab == AppTab.TASKS -> {
+                                IconButton(onClick = { scope.launch { drawer.open() } }) {
+                                    Icon(Icons.Outlined.Menu, contentDescription = "Lists")
+                                }
+                            }
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
                 )
             },
             bottomBar = {
-                if (dest is Dest.Smart || dest is Dest.ListDest) {
-                    QuickAddBar(quickAdd, { quickAdd = it }) {
-                        val listId = currentListId ?: return@QuickAddBar
-                        val due = if (dest == Dest.Smart(SmartView.TODAY)) today else null
-                        scope.launch {
-                            app.repository.addTask(quickAdd, listId, due)
-                            app.scheduler.rescheduleAll()
-                            quickAdd = ""
+                if (!wide) {
+                    TasksBottomBar(selectedTab) { next ->
+                        if (next == AppTab.MORE) {
+                            moreOpen = true
+                        } else {
+                            moreOpen = false
+                            overlayKey = null
+                            tabName = next.name
+                            if (next == AppTab.TASKS) destKey = lastTasksKey
+                            if (next != AppTab.HABITS) selectedHabitId = null
                         }
                     }
                 }
             },
+            snackbarHost = {
+                SnackbarHost(snackbar, Modifier.padding(bottom = if (wide) bottomSafePadding() else 8.dp))
+            },
+            floatingActionButton = {
+                if (showFab) {
+                    QuickAddFab(
+                        onClick = { quickAddOpen = true },
+                        modifier = Modifier.padding(bottom = if (wide) bottomSafePadding() else 4.dp),
+                    )
+                }
+            },
         ) { padding ->
             Box(Modifier.padding(padding).fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                when (val d = dest) {
-                    is Dest.Smart, is Dest.ListDest -> TaskListPane(
-                        tasks = visibleTasks,
-                        snapshot = snapshot,
-                        showCompleted = true,
-                        onToggle = { task ->
-                            scope.launch {
-                                if (task.completed) app.repository.uncompleteTask(task.id) else app.repository.completeTask(task.id)
-                                app.scheduler.rescheduleAll()
-                            }
-                        },
-                        onOpen = { editingId = it.id },
-                    )
-                    Dest.Habits -> HabitsPane(snapshot, today, onOpen = { dest = Dest.HabitDest(it.id) }, onCheck = { habit ->
-                        scope.launch {
-                            app.repository.checkInHabit(habit.id, today, "")
-                            app.scheduler.rescheduleAll()
-                        }
-                    }, onAdd = { name, schedule, reminder ->
-                        scope.launch {
-                            app.repository.addHabit(name, schedule, reminder)
-                            app.scheduler.rescheduleAll()
-                        }
-                    })
-                    is Dest.HabitDest -> {
-                        val habit = snapshot.habits.firstOrNull { it.id == d.id }
-                        if (habit != null) HabitDetailPane(habit, snapshot, today, onSave = { date, log ->
-                            scope.launch {
-                                app.repository.checkInHabit(habit.id, date, log)
-                                app.scheduler.rescheduleAll()
-                            }
-                        }, onExport = { start, end, markdown ->
-                            scope.launch {
-                                shareJournal(context, snapshot, habit, start, end, markdown)
-                            }
-                        }, onUpdate = { updated ->
-                            scope.launch {
-                                app.repository.updateHabit(updated)
-                                app.scheduler.rescheduleAll()
-                            }
-                        })
-                    }
-                    Dest.Settings -> SettingsPane(
-                        themeMode, onTheme, message,
-                        onImportCsv = { text ->
-                            scope.launch {
-                                message = runCatching { app.repository.importTickTick(text) }.getOrElse { it.message }
-                                app.scheduler.rescheduleAll()
-                            }
-                        },
-                        onImportHabits = { bytes ->
-                            scope.launch {
-                                message = runCatching { app.repository.importHabits(HabitXlsx.parse(bytes)) }.getOrElse { it.message }
-                            }
-                        },
-                        onBackup = { uri ->
-                            scope.launch {
-                                val json = BackupJson.encode(app.repository.currentSnapshot(), Instant.now().toString())
-                                context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
-                                message = "Backup saved"
-                            }
-                        },
-                        onRestore = { text ->
-                            scope.launch {
-                                message = runCatching {
-                                    app.repository.replaceAll(BackupJson.decode(text))
-                                    app.scheduler.rescheduleAll()
-                                    "Backup restored"
-                                }.getOrElse { it.message }
-                            }
-                        },
-                        onDriveBackup = {
-                            scope.launch {
-                                val json = BackupJson.encode(app.repository.currentSnapshot(), Instant.now().toString())
-                                message = app.drive.upload(json).exceptionOrNull()?.message ?: "Drive backup finished"
-                            }
-                        },
-                        onDriveRestore = {
-                            scope.launch {
-                                message = app.drive.download().fold(
-                                    onSuccess = { text ->
-                                        runCatching {
-                                            app.repository.replaceAll(BackupJson.decode(text))
-                                            app.scheduler.rescheduleAll()
-                                            "Drive backup restored"
-                                        }.getOrElse { it.message }
-                                    },
-                                    onFailure = { it.message },
-                                )
-                            }
-                        },
-                    )
-                    Dest.History -> HistoryPane(snapshot)
-                }
+                AppBody(
+                    snapshot = snapshot,
+                    wide = wide,
+                    tab = tab,
+                    dest = taskDest,
+                    overlay = overlay,
+                    visibleTasks = visibleTasks,
+                    editingId = editingId,
+                    search = search,
+                    calendarMonth = YearMonth.parse(calendarMonth),
+                    calendarDay = LocalDate.parse(calendarDay),
+                    selectedHabitId = selectedHabitId,
+                    today = today,
+                    themeMode = themeMode,
+                    message = message,
+                    drawerCallbacks = drawerCallbacks,
+                    onTheme = onTheme,
+                    onToggle = onToggle,
+                    onOpenTask = { editingId = it.id },
+                    onSearch = { search = it },
+                    onMonth = { calendarMonth = it.toString() },
+                    onDay = { calendarDay = it.toString() },
+                    onOpenHabit = { selectedHabitId = it },
+                    onMessage = { message = it },
+                    onCloseEditor = { editingId = null },
+                )
             }
         }
     }
 
-    editingId?.let { id ->
-        val detailTask = snapshot.tasks.firstOrNull { it.id == id }
-        if (detailTask != null) {
-            TaskEditor(
-                task = detailTask,
-                snapshot = snapshot,
-                onDismiss = { editingId = null },
-                onSave = { updated, reminders, checklist, tags ->
-                    scope.launch {
-                        app.repository.saveTask(updated, reminders, checklist, tags)
-                        app.scheduler.rescheduleAll()
-                        editingId = null
+    if (!wide && tab == AppTab.TASKS && overlay == null) {
+        ModalNavigationDrawer(
+            drawerState = drawer,
+            drawerContent = {
+                ModalDrawerSheet(Modifier.width(300.dp).statusBarsPadding().padding(bottom = bottomSafePadding())) {
+                    DrawerPane(snapshot, taskDest, drawerCallbacks)
+                }
+            },
+        ) { MainScaffold() }
+    } else {
+        Row(Modifier.fillMaxSize()) {
+            if (wide) {
+                TasksNavigationRail(selectedTab) { next ->
+                    if (next == AppTab.MORE) {
+                        moreOpen = true
+                    } else {
+                        moreOpen = false
+                        overlayKey = null
+                        tabName = next.name
+                        if (next == AppTab.TASKS) destKey = lastTasksKey
+                        if (next != AppTab.HABITS) selectedHabitId = null
                     }
-                },
-                onDelete = {
-                    scope.launch {
-                        app.repository.deleteTask(id)
-                        app.scheduler.rescheduleAll()
-                        editingId = null
-                    }
-                },
-            )
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxSize()) { MainScaffold() }
+        }
+    }
+
+    if (moreOpen) {
+        MoreSheet(
+            onDismiss = { moreOpen = false },
+            onSettings = { moreOpen = false; overlayKey = Dest.Settings.encode() },
+            onImportBackup = { moreOpen = false; overlayKey = Dest.ImportBackup.encode() },
+            onCompleted = { moreOpen = false; overlayKey = Dest.History.encode() },
+            onArchive = { moreOpen = false; overlayKey = Dest.Archive.encode() },
+        )
+    }
+
+    if (quickAddOpen) {
+        QuickAddSheet(
+            value = quickAdd,
+            onValue = { quickAdd = it },
+            onDismiss = { quickAddOpen = false },
+            onAdd = {
+                val listId = currentListId ?: return@QuickAddSheet
+                val due = when {
+                    tab == AppTab.CALENDAR -> LocalDate.parse(calendarDay)
+                    taskDest == Dest.Smart(SmartView.TODAY) -> today
+                    else -> null
+                }
+                scope.launch {
+                    app.repository.addTask(quickAdd, listId, due)
+                    app.scheduler.rescheduleAll()
+                    quickAdd = ""
+                    quickAddOpen = false
+                }
+            },
+        )
+    }
+
+    if (!wide) {
+        editingId?.let { id ->
+            val detailTask = snapshot.tasks.firstOrNull { it.id == id }
+            if (detailTask != null) {
+                TaskEditor(
+                    task = detailTask,
+                    snapshot = snapshot,
+                    embedded = false,
+                    onDismiss = { editingId = null },
+                    onSave = { updated, reminders, checklist, tags ->
+                        scope.launch {
+                            app.repository.saveTask(updated, reminders, checklist, tags)
+                            app.scheduler.rescheduleAll()
+                            editingId = null
+                        }
+                    },
+                    onDelete = {
+                        scope.launch {
+                            app.repository.deleteTask(id)
+                            app.scheduler.rescheduleAll()
+                            editingId = null
+                        }
+                    },
+                )
+            }
         }
     }
 }
 
-private fun filterTasks(snapshot: Snapshot, dest: Dest, today: LocalDate): List<TaskEntity> {
+private fun overlayTitle(dest: Dest, snapshot: Snapshot): String = when (dest) {
+    is Dest.Smart -> when (dest.view) {
+        SmartView.TODAY -> "Today"
+        SmartView.NEXT_7 -> "Next 7 Days"
+        SmartView.ALL -> "All"
+        SmartView.INBOX -> "Inbox"
+        SmartView.COMPLETED -> "Completed"
+    }
+    is Dest.ListDest -> snapshot.lists.firstOrNull { it.id == dest.id }?.name ?: "List"
+    Dest.Habits -> "Habits"
+    is Dest.HabitDest -> snapshot.habits.firstOrNull { it.id == dest.id }?.name ?: "Habit"
+    Dest.Settings -> "Settings"
+    Dest.History -> "Completed"
+    Dest.Archive -> "Archive"
+    Dest.ImportBackup -> "Import/Backup"
+}
+
+private data class DrawerCallbacks(
+    val onSelect: (Dest) -> Unit,
+    val onAddList: (String, String?) -> Unit,
+    val onAddCategory: (String) -> Unit,
+    val onRenameList: (String, String) -> Unit,
+    val onArchiveList: (String) -> Unit,
+    val onMoveList: (String, Int) -> Unit,
+    val onRenameCategory: (String, String) -> Unit,
+    val onArchiveCategory: (String) -> Unit,
+    val onMoveCategory: (String, Int) -> Unit,
+)
+
+@Composable
+private fun DrawerPane(snapshot: Snapshot, dest: Dest, callbacks: DrawerCallbacks) {
+    DrawerContent(
+        snapshot, dest, callbacks.onSelect, callbacks.onAddList, callbacks.onAddCategory,
+        callbacks.onRenameList, callbacks.onArchiveList, callbacks.onMoveList,
+        callbacks.onRenameCategory, callbacks.onArchiveCategory, callbacks.onMoveCategory,
+    )
+}
+
+@Composable
+private fun AppBody(
+    snapshot: Snapshot,
+    wide: Boolean,
+    tab: AppTab,
+    dest: Dest,
+    overlay: Dest?,
+    visibleTasks: List<TaskEntity>,
+    editingId: String?,
+    search: String,
+    calendarMonth: YearMonth,
+    calendarDay: LocalDate,
+    selectedHabitId: String?,
+    today: LocalDate,
+    themeMode: ThemeMode,
+    message: String?,
+    drawerCallbacks: DrawerCallbacks,
+    onTheme: (ThemeMode) -> Unit,
+    onToggle: (TaskEntity) -> Unit,
+    onOpenTask: (TaskEntity) -> Unit,
+    onSearch: (String) -> Unit,
+    onMonth: (YearMonth) -> Unit,
+    onDay: (LocalDate) -> Unit,
+    onOpenHabit: (String) -> Unit,
+    onMessage: (String?) -> Unit,
+    onCloseEditor: () -> Unit,
+) {
+    val context = LocalContext.current
+    val app = context.applicationContext as TasksApplication
+    val scope = rememberCoroutineScope()
+
+    if (overlay != null) {
+        OverlayBody(overlay, snapshot, themeMode, message, today, onTheme, onMessage, onToggle, onOpenTask)
+        return
+    }
+
+    when (tab) {
+        AppTab.TASKS, AppTab.MORE -> {
+            if (wide) {
+                Row(Modifier.fillMaxSize()) {
+                    Column(
+                        Modifier.width(280.dp).fillMaxHeight().background(MaterialTheme.colorScheme.surface)
+                            .padding(bottom = bottomSafePadding()),
+                    ) {
+                        DrawerPane(snapshot, dest, drawerCallbacks)
+                    }
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outline))
+                    Box(Modifier.weight(1f).fillMaxSize()) {
+                        TaskListPane(visibleTasks, snapshot, true, onToggle, onOpenTask)
+                    }
+                    val detailTask = editingId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
+                    if (detailTask != null) {
+                        Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outline))
+                        Box(Modifier.weight(1f).fillMaxSize()) {
+                            TaskEditor(
+                                task = detailTask,
+                                snapshot = snapshot,
+                                embedded = true,
+                                onDismiss = onCloseEditor,
+                                onSave = { updated, reminders, checklist, tags ->
+                                    scope.launch {
+                                        app.repository.saveTask(updated, reminders, checklist, tags)
+                                        app.scheduler.rescheduleAll()
+                                    }
+                                },
+                                onDelete = {
+                                    scope.launch {
+                                        app.repository.deleteTask(detailTask.id)
+                                        app.scheduler.rescheduleAll()
+                                        onCloseEditor()
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            } else {
+                TaskListPane(visibleTasks, snapshot, true, onToggle, onOpenTask)
+            }
+        }
+        AppTab.CALENDAR -> CalendarPane(
+            snapshot, calendarMonth, calendarDay, onMonth, onDay, onToggle, onOpenTask,
+        )
+        AppTab.SEARCH -> SearchPane(snapshot, search, onSearch, onToggle, onOpenTask)
+        AppTab.HABITS -> {
+            val journal = snapshot.habits.firstOrNull { it.isJournal }
+            val openId = selectedHabitId ?: if (wide) journal?.id else null
+            val habit = snapshot.habits.firstOrNull { it.id == openId }
+            if (wide) {
+                Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(0.9f).fillMaxSize()) {
+                        HabitsPane(snapshot, today, onOpen = { onOpenHabit(it.id) }, onCheck = { item ->
+                            scope.launch {
+                                app.repository.checkInHabit(item.id, today, "")
+                                app.scheduler.rescheduleAll()
+                            }
+                        }, onAdd = { name, schedule, reminder ->
+                            scope.launch {
+                                app.repository.addHabit(name, schedule, reminder)
+                                app.scheduler.rescheduleAll()
+                            }
+                        })
+                    }
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outline))
+                    Box(Modifier.weight(1.1f).fillMaxSize()) {
+                        if (habit != null) {
+                            HabitDetailPane(
+                                habit, snapshot, today,
+                                splitJournal = habit.isJournal,
+                                onSave = { date, log ->
+                                    scope.launch {
+                                        app.repository.checkInHabit(habit.id, date, log)
+                                        app.scheduler.rescheduleAll()
+                                    }
+                                },
+                                onExport = { start, end, markdown -> shareJournal(context, snapshot, habit, start, end, markdown) },
+                                onUpdate = { updated ->
+                                    scope.launch {
+                                        app.repository.updateHabit(updated)
+                                        app.scheduler.rescheduleAll()
+                                    }
+                                },
+                            )
+                        } else {
+                            Text("Select a habit", Modifier.padding(24.dp), color = Color.Gray)
+                        }
+                    }
+                }
+            } else if (habit != null) {
+                HabitDetailPane(
+                    habit, snapshot, today, splitJournal = false,
+                    onSave = { date, log ->
+                        scope.launch {
+                            app.repository.checkInHabit(habit.id, date, log)
+                            app.scheduler.rescheduleAll()
+                        }
+                    },
+                    onExport = { start, end, markdown -> shareJournal(context, snapshot, habit, start, end, markdown) },
+                    onUpdate = { updated ->
+                        scope.launch {
+                            app.repository.updateHabit(updated)
+                            app.scheduler.rescheduleAll()
+                        }
+                    },
+                )
+            } else {
+                HabitsPane(snapshot, today, onOpen = { onOpenHabit(it.id) }, onCheck = { item ->
+                    scope.launch {
+                        app.repository.checkInHabit(item.id, today, "")
+                        app.scheduler.rescheduleAll()
+                    }
+                }, onAdd = { name, schedule, reminder ->
+                    scope.launch {
+                        app.repository.addHabit(name, schedule, reminder)
+                        app.scheduler.rescheduleAll()
+                    }
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayBody(
+    overlay: Dest,
+    snapshot: Snapshot,
+    themeMode: ThemeMode,
+    message: String?,
+    today: LocalDate,
+    onTheme: (ThemeMode) -> Unit,
+    onMessage: (String?) -> Unit,
+    onToggle: (TaskEntity) -> Unit,
+    onOpenTask: (TaskEntity) -> Unit,
+) {
+    val context = LocalContext.current
+    val app = context.applicationContext as TasksApplication
+    val scope = rememberCoroutineScope()
+    when (overlay) {
+        Dest.Settings -> SettingsPane(
+            themeMode, onTheme, message,
+            onImportCsv = { text ->
+                scope.launch {
+                    onMessage(runCatching { app.repository.importTickTick(text) }.getOrElse { it.message })
+                    app.scheduler.rescheduleAll()
+                }
+            },
+            onImportHabits = { bytes ->
+                scope.launch { onMessage(runCatching { app.repository.importHabits(HabitXlsx.parse(bytes)) }.getOrElse { it.message }) }
+            },
+            onBackup = { uri ->
+                scope.launch {
+                    val json = BackupJson.encode(app.repository.currentSnapshot(), Instant.now().toString())
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
+                    onMessage("Backup saved")
+                }
+            },
+            onRestore = { text ->
+                scope.launch {
+                    onMessage(
+                        runCatching {
+                            app.repository.replaceAll(BackupJson.decode(text))
+                            app.scheduler.rescheduleAll()
+                            "Backup restored"
+                        }.getOrElse { it.message },
+                    )
+                }
+            },
+            onDriveBackup = {
+                scope.launch {
+                    val json = BackupJson.encode(app.repository.currentSnapshot(), Instant.now().toString())
+                    onMessage(app.drive.upload(json).exceptionOrNull()?.message ?: "Drive backup finished")
+                }
+            },
+            onDriveRestore = {
+                scope.launch {
+                    onMessage(
+                        app.drive.download().fold(
+                            onSuccess = { text ->
+                                runCatching {
+                                    app.repository.replaceAll(BackupJson.decode(text))
+                                    app.scheduler.rescheduleAll()
+                                    "Drive backup restored"
+                                }.getOrElse { it.message }
+                            },
+                            onFailure = { it.message },
+                        ),
+                    )
+                }
+            },
+        )
+        Dest.ImportBackup -> SettingsPane(
+            themeMode, onTheme, message,
+            onImportCsv = { text ->
+                scope.launch {
+                    onMessage(runCatching { app.repository.importTickTick(text) }.getOrElse { it.message })
+                    app.scheduler.rescheduleAll()
+                }
+            },
+            onImportHabits = { bytes ->
+                scope.launch { onMessage(runCatching { app.repository.importHabits(HabitXlsx.parse(bytes)) }.getOrElse { it.message }) }
+            },
+            onBackup = { uri ->
+                scope.launch {
+                    val json = BackupJson.encode(app.repository.currentSnapshot(), Instant.now().toString())
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
+                    onMessage("Backup saved")
+                }
+            },
+            onRestore = { text ->
+                scope.launch {
+                    onMessage(
+                        runCatching {
+                            app.repository.replaceAll(BackupJson.decode(text))
+                            app.scheduler.rescheduleAll()
+                            "Backup restored"
+                        }.getOrElse { it.message },
+                    )
+                }
+            },
+            onDriveBackup = {
+                scope.launch {
+                    val json = BackupJson.encode(app.repository.currentSnapshot(), Instant.now().toString())
+                    onMessage(app.drive.upload(json).exceptionOrNull()?.message ?: "Drive backup finished")
+                }
+            },
+            onDriveRestore = {
+                scope.launch {
+                    onMessage(
+                        app.drive.download().fold(
+                            onSuccess = { text ->
+                                runCatching {
+                                    app.repository.replaceAll(BackupJson.decode(text))
+                                    app.scheduler.rescheduleAll()
+                                    "Drive backup restored"
+                                }.getOrElse { it.message }
+                            },
+                            onFailure = { it.message },
+                        ),
+                    )
+                }
+            },
+        )
+        Dest.History -> HistoryPane(snapshot)
+        Dest.Archive -> ArchivePane(
+            snapshot,
+            onRestoreList = { id -> scope.launch { app.repository.archiveList(id, false) } },
+            onRestoreCategory = { id -> scope.launch { app.repository.archiveCategory(id, false) } },
+        )
+        is Dest.HabitDest -> {
+            val habit = snapshot.habits.firstOrNull { it.id == overlay.id }
+            if (habit != null) {
+                HabitDetailPane(
+                    habit, snapshot, today, splitJournal = false,
+                    onSave = { date, log ->
+                        scope.launch {
+                            app.repository.checkInHabit(habit.id, date, log)
+                            app.scheduler.rescheduleAll()
+                        }
+                    },
+                    onExport = { start, end, markdown -> shareJournal(context, snapshot, habit, start, end, markdown) },
+                    onUpdate = { updated ->
+                        scope.launch {
+                            app.repository.updateHabit(updated)
+                            app.scheduler.rescheduleAll()
+                        }
+                    },
+                )
+            }
+        }
+        else -> TaskListPane(filterTasks(snapshot, overlay, today), snapshot, true, onToggle, onOpenTask)
+    }
+}
+
+internal fun filterTasks(snapshot: Snapshot, dest: Dest, today: LocalDate): List<TaskEntity> {
     val tasks = snapshot.tasks
     return when (dest) {
         is Dest.ListDest -> tasks.filter { it.listId == dest.id }
@@ -353,7 +792,7 @@ private fun filterTasks(snapshot: Snapshot, dest: Dest, today: LocalDate): List<
 }
 
 @Composable
-private fun DrawerContent(
+internal fun DrawerContent(
     snapshot: Snapshot,
     dest: Dest,
     onSelect: (Dest) -> Unit,
@@ -468,7 +907,7 @@ private fun ListDrawerRow(name: String, selected: Boolean, onClick: () -> Unit, 
 }
 
 @Composable
-private fun TaskListPane(
+internal fun TaskListPane(
     tasks: List<TaskEntity>,
     snapshot: Snapshot,
     showCompleted: Boolean,
@@ -480,7 +919,7 @@ private fun TaskListPane(
     val children = tasks.filter { it.parentId != null }.groupBy { it.parentId }
     val open = roots.filter { !it.completed }
     val done = roots.filter { it.completed }
-    LazyColumn(Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 88.dp)) {
         items(open, key = { it.id }) { task ->
             Column {
                 TaskRow(task, snapshot, onToggle, onOpen)
@@ -571,46 +1010,54 @@ private fun dueLabel(date: LocalDate, minute: Int?): String {
     return day + time
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun QuickAddBar(value: String, onValue: (String) -> Unit, onAdd: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+private fun QuickAddSheet(value: String, onValue: (String) -> Unit, onDismiss: () -> Unit, onAdd: () -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
     ) {
-        OutlinedTextField(
-            value,
-            onValue,
-            Modifier.weight(1f),
-            placeholder = { Text("Add a task") },
-            singleLine = true,
-            shape = RoundedCornerShape(24.dp),
-        )
-        IconButton(onClick = { if (value.isNotBlank()) onAdd() }) {
-            Icon(Icons.Outlined.Add, contentDescription = "Add", tint = Accent)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = bottomSafePadding()).imePadding(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value,
+                onValue,
+                Modifier.weight(1f),
+                placeholder = { Text("Add a task") },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp),
+            )
+            IconButton(onClick = { if (value.isNotBlank()) onAdd() }) {
+                Icon(Icons.Outlined.Add, contentDescription = "Add", tint = Accent)
+            }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TaskEditor(
+internal fun TaskEditor(
     task: TaskEntity,
     snapshot: Snapshot,
+    embedded: Boolean = false,
     onDismiss: () -> Unit,
     onSave: (TaskEntity, List<Int>, List<ChecklistItemEntity>, List<String>) -> Unit,
     onDelete: () -> Unit,
 ) {
-    var title by remember { mutableStateOf(task.title) }
-    var notes by remember { mutableStateOf(task.notes) }
-    var due by remember { mutableStateOf(task.dueEpochDay?.let { LocalDate.ofEpochDay(it) }) }
-    var time by remember { mutableStateOf(task.dueMinuteOfDay?.let { LocalTime.of(it / 60, it % 60) }) }
-    var priority by remember { mutableStateOf(Priority.fromStorage(task.priority)) }
-    var repeat by remember { mutableStateOf(RepeatRule.decode(task.repeatRule)) }
-    var reminders by remember {
+    var title by remember(task.id) { mutableStateOf(task.title) }
+    var notes by remember(task.id) { mutableStateOf(task.notes) }
+    var due by remember(task.id) { mutableStateOf(task.dueEpochDay?.let { LocalDate.ofEpochDay(it) }) }
+    var time by remember(task.id) { mutableStateOf(task.dueMinuteOfDay?.let { LocalTime.of(it / 60, it % 60) }) }
+    var priority by remember(task.id) { mutableStateOf(Priority.fromStorage(task.priority)) }
+    var repeat by remember(task.id) { mutableStateOf(RepeatRule.decode(task.repeatRule)) }
+    var reminders by remember(task.id) {
         mutableStateOf(snapshot.reminders.filter { it.taskId == task.id }.map { it.minutesBefore }.ifEmpty { emptyList() })
     }
-    var checklist by remember { mutableStateOf(snapshot.checklist.filter { it.taskId == task.id }) }
-    var tags by remember {
+    var checklist by remember(task.id) { mutableStateOf(snapshot.checklist.filter { it.taskId == task.id }) }
+    var tags by remember(task.id) {
         val tagMap = snapshot.tags.associateBy { it.id }
         mutableStateOf(snapshot.taskTags.filter { it.taskId == task.id }.mapNotNull { tagMap[it.tagId]?.name }.joinToString(", "))
     }
@@ -626,9 +1073,14 @@ private fun TaskEditor(
     val scope = rememberCoroutineScope()
     val subtasks = snapshot.tasks.filter { it.parentId == task.id }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val editorBody: @Composable () -> Unit = {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize()
+                    .then(if (embedded) Modifier else Modifier.statusBarsPadding())
+                    .padding(bottom = if (embedded) 8.dp else bottomSafePadding())
+                    .imePadding(),
+            ) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -768,6 +1220,14 @@ private fun TaskEditor(
         }
     }
 
+    if (embedded) {
+        editorBody()
+    } else {
+        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            editorBody()
+        }
+    }
+
     if (showDatePicker) {
         val initial = (due ?: LocalDate.now()).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
         val picker = rememberDatePickerState(initialSelectedDateMillis = initial)
@@ -801,7 +1261,7 @@ private fun TaskEditor(
 }
 
 @Composable
-private fun HabitsPane(
+internal fun HabitsPane(
     snapshot: Snapshot,
     today: LocalDate,
     onOpen: (HabitEntity) -> Unit,
@@ -814,7 +1274,7 @@ private fun HabitsPane(
     val weekdays = listOf(DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f)) {
-            items(snapshot.habits.filter { !it.archived }, key = { it.id }) { habit ->
+            items(HabitOrder.visible(snapshot.habits), key = { it.id }) { habit ->
                 val done = snapshot.checkIns.any { it.habitId == habit.id && it.epochDay == today.toEpochDay() && it.completed }
                 val dates = snapshot.checkIns.filter { it.habitId == habit.id && it.completed }.map { LocalDate.ofEpochDay(it.epochDay) }.toSet()
                 val streak = HabitStreaks.currentStreak(HabitSchedule.decode(habit.schedule), dates, today)
@@ -834,7 +1294,7 @@ private fun HabitsPane(
                 }
             }
         }
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(12.dp).padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(name, { name = it }, Modifier.weight(1f), placeholder = { Text("New habit") }, singleLine = true)
                 TextButton(onClick = {
@@ -865,10 +1325,11 @@ private fun HabitsPane(
 }
 
 @Composable
-private fun HabitDetailPane(
+internal fun HabitDetailPane(
     habit: HabitEntity,
     snapshot: Snapshot,
     today: LocalDate,
+    splitJournal: Boolean = false,
     onSave: (LocalDate, String) -> Unit,
     onExport: (LocalDate, LocalDate, Boolean) -> Unit,
     onUpdate: (HabitEntity) -> Unit,
@@ -882,8 +1343,21 @@ private fun HabitDetailPane(
     var days by remember(habit.id, habit.schedule) { mutableStateOf(schedule.weekdays) }
     val weekdays = listOf(DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY, DayOfWeek.SUNDAY)
     val history = snapshot.checkIns.filter { it.habitId == habit.id }.sortedByDescending { it.epochDay }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        if (habit.isJournal) {
+    val historyList: @Composable () -> Unit = {
+        LazyColumn(Modifier.fillMaxSize().padding(16.dp)) {
+            item { Text("History", Modifier.padding(bottom = 6.dp), fontWeight = FontWeight.SemiBold) }
+            items(history, key = { it.id }) { entry ->
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Text(LocalDate.ofEpochDay(entry.epochDay).toString(), fontWeight = FontWeight.Medium)
+                    if (entry.logText.isNotBlank()) Text(entry.logText, color = MaterialTheme.colorScheme.onSurface)
+                    else Text(if (entry.completed) "Checked in" else "Missed", color = Color.Gray)
+                }
+                HorizontalDivider()
+            }
+        }
+    }
+    val journalEditor: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().padding(16.dp).verticalScroll(rememberScrollState())) {
             Text("Today", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
             OutlinedTextField(
                 log,
@@ -909,6 +1383,15 @@ private fun HabitDetailPane(
                     onExport(start, end, false)
                 }) { Text("Export JSON") }
             }
+        }
+    }
+    if (habit.isJournal && splitJournal) {
+        JournalSplitPane(history = historyList, editor = journalEditor)
+        return
+    }
+    Column(Modifier.fillMaxSize().padding(if (habit.isJournal) 0.dp else 16.dp)) {
+        if (habit.isJournal) {
+            journalEditor()
         } else {
             Button(onClick = { onSave(today, log) }) { Text(if (existing?.completed == true) "Checked in today" else "Check in") }
             Text("Schedule", Modifier.padding(top = 12.dp), fontWeight = FontWeight.SemiBold)
@@ -930,22 +1413,12 @@ private fun HabitDetailPane(
                 }
             }
         }
-        Text("History", Modifier.padding(top = 12.dp, bottom = 6.dp), fontWeight = FontWeight.SemiBold)
-        LazyColumn {
-            items(history, key = { it.id }) { entry ->
-                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text(LocalDate.ofEpochDay(entry.epochDay).toString(), fontWeight = FontWeight.Medium)
-                    if (entry.logText.isNotBlank()) Text(entry.logText, color = MaterialTheme.colorScheme.onSurface)
-                    else Text(if (entry.completed) "Checked in" else "Missed", color = Color.Gray)
-                }
-                HorizontalDivider()
-            }
-        }
+        Box(Modifier.weight(1f)) { historyList() }
     }
 }
 
 @Composable
-private fun HistoryPane(snapshot: Snapshot) {
+internal fun HistoryPane(snapshot: Snapshot) {
     LazyColumn(Modifier.fillMaxSize()) {
         items(snapshot.completions, key = { it.id }) { item ->
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -957,7 +1430,7 @@ private fun HistoryPane(snapshot: Snapshot) {
 }
 
 @Composable
-private fun SettingsPane(
+internal fun SettingsPane(
     themeMode: ThemeMode,
     onTheme: (ThemeMode) -> Unit,
     message: String?,
@@ -993,7 +1466,7 @@ private fun SettingsPane(
         uri ?: return@rememberLauncherForActivityResult
         context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { onRestore(it.readText()) }
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Appearance", fontWeight = FontWeight.SemiBold)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ThemeMode.entries.forEach { mode ->
